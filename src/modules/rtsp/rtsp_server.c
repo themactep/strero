@@ -24,6 +24,7 @@
 #include "../../common.h"
 #include "../../config.h"
 #include "rtsp_server.h"
+#include "rtsp_tx.h"
 #include "hal/imp.h"
 
 
@@ -98,6 +99,169 @@ static int rtsp_client_tls_write(rtsp_client_t* client, const char* buffer, size
 static int send_rtp_packet(rtsp_client_t* client, const void* data, unsigned int size, uint32_t timestamp, bool marker);
 static int send_rtsp_response(rtsp_client_t* client, int status_code, const char* status_text, const char* headers, const char* body);
 static void* server_thread_func(void* arg);
+static void rtsp_prepare_client_socket(int fd);
+static void rtsp_wake_sender(rtsp_server_t* server);
+static int rtsp_udp_send(rtsp_client_t* client, const void* buf, size_t len);
+static int rtsp_send_tcp_rtp(rtsp_client_t* client, const uint8_t* hdr, size_t hdr_len,
+                             const uint8_t* payload, size_t payload_len);
+static ssize_t rtsp_tls_write_nonblock(void* ctx, const void* buf, size_t len);
+static void server_reap_clients(rtsp_server_t* server);
+
+static void rtsp_prepare_client_socket(int fd)
+{
+    int flags;
+    int one = 1;
+    int snd = 32 * 1024;
+
+    if (fd < 0)
+        return;
+    flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0)
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &snd, sizeof(snd));
+}
+
+static void rtsp_wake_sender(rtsp_server_t* server)
+{
+    char byte = 1;
+    ssize_t n;
+
+    if (!server || server->tx_wake_w < 0)
+        return;
+    n = write(server->tx_wake_w, &byte, 1);
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        /* The select timeout still notices a pending queue. */
+    }
+}
+
+static int rtsp_udp_send(rtsp_client_t* client, const void* buf, size_t len)
+{
+    ssize_t sent;
+    int flags = 0;
+
+    if (!client || client->rtp_socket_fd < 0)
+        return -1;
+#ifdef MSG_DONTWAIT
+    flags |= MSG_DONTWAIT;
+#endif
+    sent = sendto(client->rtp_socket_fd, buf, len, flags,
+                   (struct sockaddr*)&client->rtp_addr, sizeof(client->rtp_addr));
+    if (sent < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+            return 0;
+        IMP_LOG_ERR(TAG, "Failed to send RTP datagram: %s", strerror(errno));
+        return -1;
+    }
+    return ((size_t)sent == len) ? (int)sent : 0;
+}
+
+/* Queue one interleaved RTP packet. hdr is the RTP header plus any FU bytes.
+ * Returns RTP bytes queued, -2 if the client is dropping, -1 on hard failure. */
+static int rtsp_send_tcp_rtp(rtsp_client_t* client, const uint8_t* hdr, size_t hdr_len,
+                             const uint8_t* payload, size_t payload_len)
+{
+    uint8_t prefix[4 + 64];
+    size_t rtp_size;
+    int qrc;
+
+    if (!client)
+        return -1;
+    if (hdr_len > 64)
+        return -1;
+    rtp_size = hdr_len + payload_len;
+    if (rtp_size > 0xFFFF)
+        return -1;
+    prefix[0] = '$';
+    prefix[1] = (uint8_t)client->rtp_port;
+    prefix[2] = (uint8_t)((rtp_size >> 8) & 0xFF);
+    prefix[3] = (uint8_t)(rtp_size & 0xFF);
+    if (hdr_len > 0 && hdr)
+        memcpy(prefix + 4, hdr, hdr_len);
+    qrc = rtsp_tx_enqueue_packet(client, prefix, 4 + hdr_len, payload, payload_len);
+    if (qrc == NET_SENDQ_DROPPED)
+        return -2;
+    if (qrc != NET_SENDQ_OK)
+        return -1;
+    return (int)rtp_size;
+}
+
+static ssize_t rtsp_tls_write_nonblock(void* ctx, const void* buf, size_t len)
+{
+    rtsp_client_t* client = (rtsp_client_t*)ctx;
+
+    if (!client || !buf || len == 0 || !client->use_tls || !client->ssl_context) {
+        errno = EIO;
+        return -1;
+    }
+    if (len > 16384)
+        len = 16384;
+
+#if defined(RTSPS_BACKEND_OPENSSL)
+    {
+        int ret;
+        int err;
+        pthread_mutex_lock(&client->ssl_mutex);
+        ret = SSL_write((SSL*)client->ssl_context, buf, (int)len);
+        if (ret > 0) {
+            pthread_mutex_unlock(&client->ssl_mutex);
+            return ret;
+        }
+        err = SSL_get_error((SSL*)client->ssl_context, ret);
+        pthread_mutex_unlock(&client->ssl_mutex);
+        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+            errno = EAGAIN;
+            return -1;
+        }
+        errno = EIO;
+        return -1;
+    }
+#elif defined(RTSPS_BACKEND_MBEDTLS)
+    {
+        int ret;
+        pthread_mutex_lock(&client->ssl_mutex);
+        ret = mbedtls_ssl_write((mbedtls_ssl_context*)client->ssl_context,
+                                (const unsigned char*)buf, len);
+        pthread_mutex_unlock(&client->ssl_mutex);
+        if (ret > 0)
+            return ret;
+        if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            errno = EAGAIN;
+            return -1;
+        }
+        errno = EIO;
+        return -1;
+    }
+#else
+    (void)client;
+    errno = EIO;
+    return -1;
+#endif
+}
+
+static void server_reap_clients(rtsp_server_t* server)
+{
+    int i;
+
+    if (!server)
+        return;
+    for (i = 0; i < MAX_RTSP_CLIENTS; i++) {
+        rtsp_client_t* client = &server->clients[i];
+        int drop = 0;
+
+        if (!client->tx_lock_ready)
+            continue;
+        pthread_mutex_lock(&client->tx_lock);
+        drop = client->active && (client->close_requested || net_sendq_is_fatal(client->tx));
+        pthread_mutex_unlock(&client->tx_lock);
+        if (!drop)
+            continue;
+        IMP_LOG_WARN(TAG, "Dropping RTSP client %d after send backpressure or socket error", i);
+        cleanup_client(client);
+        if (server->client_count > 0)
+            server->client_count--;
+    }
+}
 
 rtsp_server_t* rtsp_server_create(const rtsp_server_config_t* config)
 {
@@ -120,6 +284,8 @@ rtsp_server_t* rtsp_server_create(const rtsp_server_config_t* config)
     server->streams = NULL;
     server->running = false;
     server->should_stop = false;
+    server->tx_wake_r = -1;
+    server->tx_wake_w = -1;
 
     /* Initialize TLS contexts */
     server->tls_context = NULL;
@@ -161,6 +327,9 @@ rtsp_server_t* rtsp_server_create(const rtsp_server_config_t* config)
         server->clients[i].active = false;
         /* Initialize SSL mutex */
         pthread_mutex_init(&server->clients[i].ssl_mutex, NULL);
+        if (rtsp_tx_init(&server->clients[i]) != 0) {
+            IMP_LOG_ERR(TAG, "Failed to init send queue for client %d", i);
+        }
     }
 
     IMP_LOG_DBG(TAG, "RTSP server created successfully");
@@ -194,6 +363,7 @@ void rtsp_server_destroy(rtsp_server_t* server)
     for (int i = 0; i < MAX_RTSP_CLIENTS; i++) {
         IMP_LOG_DBG(TAG, "Cleaning up client %d", i);
         cleanup_client(&server->clients[i]);
+        rtsp_tx_destroy(&server->clients[i]);
     }
 
     /* Clean up GOP cache */
@@ -413,6 +583,26 @@ int rtsp_server_start(rtsp_server_t* server,
         IMP_LOG_INFO(TAG, "TLS socket listening successfully on port %d", server->config.tls_port);
     }
 
+    /* Wake pipe so a frame-thread enqueue can arm POLLOUT without waiting out select. */
+    {
+        int wake[2] = {-1, -1};
+        if (pipe(wake) == 0) {
+            int fl;
+            server->tx_wake_r = wake[0];
+            server->tx_wake_w = wake[1];
+            fl = fcntl(server->tx_wake_r, F_GETFL, 0);
+            if (fl >= 0)
+                fcntl(server->tx_wake_r, F_SETFL, fl | O_NONBLOCK);
+            fl = fcntl(server->tx_wake_w, F_GETFL, 0);
+            if (fl >= 0)
+                fcntl(server->tx_wake_w, F_SETFL, fl | O_NONBLOCK);
+        } else {
+            IMP_LOG_WARN(TAG, "Send-queue wake pipe failed: %s", strerror(errno));
+            server->tx_wake_r = -1;
+            server->tx_wake_w = -1;
+        }
+    }
+
     /* STEP 2: Re-enable RTSP server thread */
     IMP_LOG_INFO(TAG, "Starting RTSP server thread...");
     server->running = true;
@@ -424,6 +614,14 @@ int rtsp_server_start(rtsp_server_t* server,
         server->running = false;
         close(server->listen_socket);
         server->listen_socket = -1;
+        if (server->tx_wake_r >= 0) {
+            close(server->tx_wake_r);
+            server->tx_wake_r = -1;
+        }
+        if (server->tx_wake_w >= 0) {
+            close(server->tx_wake_w);
+            server->tx_wake_w = -1;
+        }
         return -1;
     }
     IMP_LOG_INFO(TAG, "RTSP server thread started successfully");
@@ -434,10 +632,19 @@ int rtsp_server_start(rtsp_server_t* server,
     if (ret != 0) {
         IMP_LOG_ERR(TAG, "Failed to create RTP thread: %s", strerror(ret));
         server->should_stop = true;
+        rtsp_wake_sender(server);
         pthread_join(server->server_thread, NULL);
         server->running = false;
         close(server->listen_socket);
         server->listen_socket = -1;
+        if (server->tx_wake_r >= 0) {
+            close(server->tx_wake_r);
+            server->tx_wake_r = -1;
+        }
+        if (server->tx_wake_w >= 0) {
+            close(server->tx_wake_w);
+            server->tx_wake_w = -1;
+        }
         return -1;
     }
     IMP_LOG_INFO(TAG, "RTP thread started successfully");
@@ -463,6 +670,7 @@ int rtsp_server_stop(rtsp_server_t* server)
         close(server->listen_socket);
         server->listen_socket = -1;
     }
+    rtsp_wake_sender(server);
 
     /* Wait for threads to finish */
     IMP_LOG_INFO(TAG, "Waiting for server thread to finish...");
@@ -471,6 +679,15 @@ int rtsp_server_stop(rtsp_server_t* server)
 
     /* Mark server as stopped */
     server->running = false;
+
+    if (server->tx_wake_r >= 0) {
+        close(server->tx_wake_r);
+        server->tx_wake_r = -1;
+    }
+    if (server->tx_wake_w >= 0) {
+        close(server->tx_wake_w);
+        server->tx_wake_w = -1;
+    }
 
     IMP_LOG_INFO(TAG, "RTSP server stopped");
     return 0;
@@ -604,14 +821,24 @@ static int send_frame_to_client(rtsp_server_t* server,
     /* Use monotonic frame-based timestamp for smooth playback */
     uint32_t rtp_timestamp = calculate_monotonic_rtp_timestamp(channel);
 
-    /* Send NAL units to client */
+    /* Send NAL units to client. TCP writes are queued; a negative result means
+     * this client must resync or be disconnected, not that other clients stall. */
     for (int i = 0; i < nal_count; i++) {
-        if (nal_offsets[i] < frame_size && nal_sizes[i] > 0) {
-            send_rtp_packet(client,
-                            data + nal_offsets[i],
-                            nal_sizes[i],
-                            rtp_timestamp,
-                            i == nal_count - 1);
+        int rc;
+        if (nal_offsets[i] >= frame_size || nal_sizes[i] == 0)
+            continue;
+        rc = send_rtp_packet(client,
+                             data + nal_offsets[i],
+                             nal_sizes[i],
+                             rtp_timestamp,
+                             i == nal_count - 1);
+        if (rc == -1) {
+            client->close_requested = 1;
+            break;
+        }
+        if (rc == -2) {
+            client->needs_idr = true;
+            break;
         }
     }
 
@@ -821,46 +1048,89 @@ int rtsp_server_send_frame(rtsp_server_t* server,
         }
     }
 
-    /* Send frame to clients, honoring needs_idr flag to prevent SPS/PPS race condition */
+    /* Queue the frame for each playing client. TCP admission is per client, so one
+     * stalled viewer drops its own frames and cannot block the others. */
     unsigned long current_time_us = get_monotonic_time_us();
+    int deliver[MAX_RTSP_CLIENTS];
+    int any_tcp = 0;
+    net_buf_t* shared = NULL;
+    int need_wake = 0;
+
+    memset(deliver, 0, sizeof(deliver));
     for (int i = 0; i < MAX_RTSP_CLIENTS; i++) {
         rtsp_client_t* client = &server->clients[i];
+        int send_it = 0;
 
-        if (client->active && client->state == RTSP_CLIENT_STATE_PLAYING && client->video_channel == channel) {
+        if (!client->active || client->state != RTSP_CLIENT_STATE_PLAYING ||
+            client->video_channel != channel || client->close_requested) {
+            continue;
+        }
 
-            if (client->needs_idr) {
-                /* Check timeout - if client has been waiting more than 5 seconds, allow any frame */
-                unsigned long wait_time_us = current_time_us - client->idr_wait_start_us;
-                if (wait_time_us > 5000000) { /* 5 seconds in microseconds */
-                    IMP_LOG_WARN(TAG, "Client %d timeout waiting for IDR frame (%lu.%06lu seconds), allowing any frame",
-                                i, wait_time_us / 1000000, wait_time_us % 1000000);
-                    client->needs_idr = false;
-                    send_frame_to_client(server, client, frame_data, frame_size, channel);
-                } else if (is_idr_frame) {
-                    /* This is an IDR frame, send it! */
-                    // IMP_LOG_INFO(TAG, "Sending initial IDR frame to new client %d after %lu.%06lu seconds wait",
-                    //             i, wait_time_us / 1000000, wait_time_us % 1000000);
-                    send_frame_to_client(server, client, frame_data, frame_size, channel);
-
-                    /* The client has its keyframe, so we can clear the flag */
-                    client->needs_idr = false;
-                } else if (has_parameter_sets) {
-                    /* This frame contains SPS/PPS - send it as new clients need parameter sets */
-                    // IMP_LOG_INFO(TAG, "Sending parameter sets (SPS/PPS) to new client %d", i);
-                    send_frame_to_client(server, client, frame_data, frame_size, channel);
-                // } else {
-                //     /* This is a P-frame or other non-essential frame. Skip/drop it for this new client */
-                //     if (wait_time_us % 1000000 < 100000) { /* Log every ~1 second to avoid spam */
-                //         IMP_LOG_DBG(TAG, "Dropping non-essential frame for new client %d (waiting %lu.%06lu seconds for keyframe)",
-                //                    i, wait_time_us / 1000000, wait_time_us % 1000000);
-                //     }
-                }
-            } else {
-                /* This client is already streaming, send any frame */
-                send_frame_to_client(server, client, frame_data, frame_size, channel);
+        if (client->needs_idr) {
+            unsigned long wait_time_us = current_time_us - client->idr_wait_start_us;
+            if (wait_time_us > 5000000) {
+                IMP_LOG_WARN(TAG, "Client %d timeout waiting for IDR frame (%lu.%06lu seconds), allowing any frame",
+                            i, wait_time_us / 1000000, wait_time_us % 1000000);
+                client->needs_idr = false;
+                send_it = 1;
+            } else if (is_idr_frame || has_parameter_sets) {
+                send_it = 1;
             }
+        } else {
+            send_it = 1;
+        }
+        if (!send_it)
+            continue;
+
+        if (client->transport_mode == RTSP_TRANSPORT_TCP) {
+            int admitted = rtsp_tx_begin_frame(client, frame_size, is_idr_frame);
+            if (admitted == NET_SENDQ_DISCONNECT) {
+                IMP_LOG_WARN(TAG, "Client %d exceeded send backpressure, disconnecting", i);
+                client->close_requested = 1;
+                continue;
+            }
+            if (admitted == NET_SENDQ_DROPPED) {
+                if (!client->needs_idr || is_idr_frame) {
+                    client->idr_wait_start_us = current_time_us;
+                    request_idr_frame(channel);
+                }
+                client->needs_idr = true;
+                continue;
+            }
+            any_tcp = 1;
+        }
+
+        if (is_idr_frame)
+            client->needs_idr = false;
+        deliver[i] = 1;
+    }
+
+    if (any_tcp)
+        shared = net_buf_create(frame_data, frame_size);
+
+    for (int i = 0; i < MAX_RTSP_CLIENTS; i++) {
+        rtsp_client_t* client;
+        if (!deliver[i])
+            continue;
+        client = &server->clients[i];
+        client->tx_frame = shared;
+        client->tx_frame_base = (const uint8_t*)frame_data;
+        send_frame_to_client(server, client, frame_data, frame_size, channel);
+        client->tx_frame = NULL;
+        client->tx_frame_base = NULL;
+        if (client->transport_mode == RTSP_TRANSPORT_TCP) {
+            rtsp_tx_end_frame(client);
+            if (rtsp_tx_flush(client, rtsp_tls_write_nonblock) < 0)
+                client->close_requested = 1;
+            else if (rtsp_tx_pending(client))
+                need_wake = 1;
         }
     }
+
+    if (shared)
+        net_buf_unref(shared);
+    if (need_wake)
+        rtsp_wake_sender(server);
 
     return 0; /* Skip all the GOP cache code below */
 
@@ -1209,6 +1479,7 @@ static void* server_thread_func(void* arg)
 {
     rtsp_server_t* server = (rtsp_server_t*) arg;
     fd_set read_fds;
+    fd_set write_fds;
     struct timeval timeout;
     int max_fd;
 
@@ -1216,12 +1487,20 @@ static void* server_thread_func(void* arg)
 
     while (!server->should_stop) {
         FD_ZERO(&read_fds);
+        FD_ZERO(&write_fds);
         max_fd = 0;
+        server_reap_clients(server);
 
         /* Add listen socket to fd set */
         if (server->listen_socket >= 0) {
             FD_SET(server->listen_socket, &read_fds);
             max_fd = server->listen_socket;
+        }
+
+        if (server->tx_wake_r >= 0) {
+            FD_SET(server->tx_wake_r, &read_fds);
+            if (server->tx_wake_r > max_fd)
+                max_fd = server->tx_wake_r;
         }
 
         /* Add TLS listen socket to fd set */
@@ -1232,12 +1511,19 @@ static void* server_thread_func(void* arg)
             }
         }
 
-        /* Add client sockets to fd set */
+        /* Add client sockets to fd set. Writable clients with queued bytes are armed
+         * for POLLOUT so a stalled TCP window cannot block the frame thread. */
+        int watch_write[MAX_RTSP_CLIENTS];
+        memset(watch_write, 0, sizeof(watch_write));
         for (int i = 0; i < MAX_RTSP_CLIENTS; i++) {
             if (server->clients[i].active && server->clients[i].socket_fd >= 0) {
                 FD_SET(server->clients[i].socket_fd, &read_fds);
                 if (server->clients[i].socket_fd > max_fd) {
                     max_fd = server->clients[i].socket_fd;
+                }
+                if (rtsp_tx_pending(&server->clients[i])) {
+                    FD_SET(server->clients[i].socket_fd, &write_fds);
+                    watch_write[i] = 1;
                 }
             }
         }
@@ -1246,7 +1532,7 @@ static void* server_thread_func(void* arg)
         timeout.tv_sec = 1;
         timeout.tv_usec = 0;
 
-        int activity = select(max_fd + 1, &read_fds, NULL, NULL, &timeout);
+        int activity = select(max_fd + 1, &read_fds, &write_fds, NULL, &timeout);
 
         if (activity < 0) {
             if (errno != EINTR) {
@@ -1312,6 +1598,30 @@ static void* server_thread_func(void* arg)
             continue;
         }
 
+        if (server->tx_wake_r >= 0 && FD_ISSET(server->tx_wake_r, &read_fds)) {
+            char drain[64];
+            while (read(server->tx_wake_r, drain, sizeof(drain)) > 0) {
+            }
+        }
+
+        for (int i = 0; i < MAX_RTSP_CLIENTS; i++) {
+            int fd = server->clients[i].socket_fd;
+            if (!watch_write[i] || fd < 0)
+                continue;
+            if (FD_ISSET(fd, &write_fds)) {
+                if (rtsp_tx_flush(&server->clients[i], rtsp_tls_write_nonblock) < 0)
+                    server->clients[i].close_requested = 1;
+            }
+        }
+        if (server->tx_wake_r >= 0 && FD_ISSET(server->tx_wake_r, &read_fds)) {
+            for (int i = 0; i < MAX_RTSP_CLIENTS; i++) {
+                if (!server->clients[i].active || !rtsp_tx_pending(&server->clients[i]))
+                    continue;
+                if (rtsp_tx_flush(&server->clients[i], rtsp_tls_write_nonblock) < 0)
+                    server->clients[i].close_requested = 1;
+            }
+        }
+
         IMP_LOG_DBG(TAG, "Checking for new connections");
         /* Check for new connections */
         if (server->listen_socket >= 0 && FD_ISSET(server->listen_socket, &read_fds)) {
@@ -1340,14 +1650,18 @@ static void* server_thread_func(void* arg)
                     /* Find a free client slot */
                     rtsp_client_t* client = find_free_client_slot(server);
                     if (client) {
-                        /* Initialize client */
+                        /* Plain sockets are non-blocking so send() cannot stall the process. */
+                        rtsp_prepare_client_socket(client_fd);
                         client->socket_fd = client_fd;
                         client->rtp_socket_fd = -1;
                         client->active = true;
+                        client->close_requested = 0;
                         client->state = RTSP_CLIENT_STATE_INIT;
                         client->transport_mode = RTSP_TRANSPORT_UDP;
                         client->needs_idr = false;
                         client->idr_wait_start_us = 0;
+                        client->tx_frame = NULL;
+                        client->tx_frame_base = NULL;
                         memcpy(&client->client_addr, &client_addr, sizeof(client_addr));
                         client->last_activity_us = get_monotonic_time_us();
                         generate_session_id(client->session_id, sizeof(client->session_id));
@@ -1405,14 +1719,17 @@ static void* server_thread_func(void* arg)
                     /* Find a free client slot */
                     rtsp_client_t* client = find_free_client_slot(server);
                     if (client) {
-                        /* Initialize client */
+                        /* Handshake stays blocking; the socket is made non-blocking after. */
                         client->socket_fd = client_fd;
                         client->rtp_socket_fd = -1;
                         client->active = true;
+                        client->close_requested = 0;
                         client->state = RTSP_CLIENT_STATE_INIT;
                         client->transport_mode = RTSP_TRANSPORT_UDP;
                         client->needs_idr = false;
                         client->idr_wait_start_us = 0;
+                        client->tx_frame = NULL;
+                        client->tx_frame_base = NULL;
                         memcpy(&client->client_addr, &client_addr, sizeof(client_addr));
                         client->last_activity_us = get_monotonic_time_us();
                         generate_session_id(client->session_id, sizeof(client->session_id));
@@ -1427,8 +1744,11 @@ static void* server_thread_func(void* arg)
                         /* Perform TLS handshake */
                         if (rtsp_client_tls_accept(server, client, client_fd) < 0) {
                             IMP_LOG_ERR(TAG, "TLS handshake failed for client");
+                            client->active = false;
+                            client->socket_fd = -1;
                             close(client_fd);
                         } else {
+                            rtsp_prepare_client_socket(client_fd);
                             /* Initialize RTP parameters */
                             client->rtp_seq = (uint16_t) rand();
                             client->rtp_timestamp = (uint32_t) rand();
@@ -1480,12 +1800,9 @@ static void* server_thread_func(void* arg)
                 }
 
                 if (result < 0) {
-                    /* Client disconnected or error */
+                    /* Client disconnected or error. cleanup takes the send lock, so the
+                     * frame thread cannot block in this socket. */
                     IMP_LOG_DBG(TAG, "Client %d disconnected", i);
-                    /* Mark client as inactive first to stop other threads from using it */
-                    server->clients[i].active = false;
-                    /* Small delay to let other threads finish their operations */
-                    usleep(10000); /* 10ms delay */
                     cleanup_client(&server->clients[i]);
                     server->client_count--;
                 }
@@ -1558,6 +1875,11 @@ static int handle_client_connection(rtsp_server_t* server, int client_index)
     bytes_received = rtsp_client_tls_read(client, buffer, sizeof(buffer) - 1);
     IMP_LOG_INFO(TAG, "recv() returned %d bytes", bytes_received);
     if (bytes_received <= 0) {
+        if (bytes_received < 0 &&
+            (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+            /* Non-blocking socket has nothing to read yet. */
+            return 0;
+        }
         if (bytes_received == 0) {
             /* Client closed connection */
             IMP_LOG_INFO(TAG, "Client closed connection (recv returned 0)");
@@ -1840,15 +2162,16 @@ static int send_rtsp_response(rtsp_client_t* client,
         len += snprintf(response + len, sizeof(response) - len, "\r\n");
     }
 
-    /* Send response (TLS-aware) */
-    int bytes_sent = rtsp_client_tls_write(client, response, len);
-    if (bytes_sent < 0) {
-        IMP_LOG_ERR(TAG, "Failed to send RTSP response: %s", strerror(errno));
-        /* Don't mark client as inactive here - let the main loop handle cleanup */
+    /* Queue the response and flush without blocking. A full TCP window keeps the
+     * bytes queued until the socket is writable. */
+    if (len < 0)
+        return -1;
+    if (rtsp_tx_send_control(client, response, (size_t)len, rtsp_tls_write_nonblock) != NET_SENDQ_OK) {
+        IMP_LOG_ERR(TAG, "Failed to queue RTSP response");
         return -1;
     }
 
-    IMP_LOG_INFO(TAG, "Sent RTSP response (%d bytes):\n%s", bytes_sent, response);
+    IMP_LOG_INFO(TAG, "Queued RTSP response (%d bytes):\n%s", len, response);
     return 0;
 }
 
@@ -2086,6 +2409,12 @@ setup_udp_transport:
             IMP_LOG_WARN(TAG, "Failed to set RTP socket receive buffer size: %s", strerror(errno));
         }
 
+        {
+            int fl = fcntl(client->rtp_socket_fd, F_GETFL, 0);
+            if (fl >= 0)
+                fcntl(client->rtp_socket_fd, F_SETFL, fl | O_NONBLOCK);
+        }
+
         IMP_LOG_INFO(TAG, "Created RTP UDP socket (fd=%d) for client %s:%d with optimized buffers",
                      client->rtp_socket_fd, inet_ntoa(client->rtp_addr.sin_addr), client->rtp_port);
 
@@ -2143,17 +2472,16 @@ static int handle_play_request(rtsp_server_t* server, rtsp_client_t* client)
         return send_rtsp_response(client, RTSP_STATUS_BAD_REQUEST, "Bad Request", NULL, NULL);
     }
 
-    /* Update client state */
-    client->state = RTSP_CLIENT_STATE_PLAYING;
-
     /* Always generate fresh RTP parameters for new PLAY session to avoid sequence number issues */
     client->rtp_seq = (uint16_t) rand();
     client->rtp_ssrc = (uint32_t) rand();
     // IMP_LOG_INFO(TAG, "Generated fresh RTP sequence number: %u, SSRC: %u", client->rtp_seq, client->rtp_ssrc);
 
-    /* Send response first */
+    /* Queue the PLAY response before entering PLAYING so media cannot jump ahead of it. */
     const char* headers = "Range: npt=0.000-\r\n";
     int result = send_rtsp_response(client, RTSP_STATUS_OK, "OK", headers, NULL);
+    if (result == 0)
+        client->state = RTSP_CLIENT_STATE_PLAYING;
 
     /* Skip GOP cache - always start clients with fresh IDR frames from live stream */
     if (result == 0 && client->video_channel < MAX_VIDEO_STREAMS) {
@@ -2197,16 +2525,14 @@ static int handle_teardown_request(rtsp_server_t* server, rtsp_client_t* client)
 {
     IMP_LOG_INFO(TAG, "Handling TEARDOWN request - client requesting session termination");
 
-    /* Update client state */
+    /* Stop media, drop queued frames, then try to flush the small response. */
     client->state = RTSP_CLIENT_STATE_INIT;
+    rtsp_tx_drop_media(client);
 
-    /* Send response */
     int ret = send_rtsp_response(client, RTSP_STATUS_OK, "OK", NULL, NULL);
-
     if (ret == 0) {
-        IMP_LOG_INFO(TAG, "TEARDOWN response sent successfully, cleaning up client");
-        /* Allow time for response to be transmitted before cleanup */
-        usleep(10000); /* 10ms delay */
+        IMP_LOG_INFO(TAG, "TEARDOWN response queued, flushing before close");
+        rtsp_tx_flush_wait(client, rtsp_tls_write_nonblock, 30);
     } else {
         IMP_LOG_WARN(TAG, "Failed to send TEARDOWN response, proceeding with cleanup");
     }
@@ -2473,19 +2799,12 @@ static int send_h265_fragmented_rtp(
 
         /* Send packet */
         if (client->transport_mode == RTSP_TRANSPORT_UDP) {
-            if (sendto(client->rtp_socket_fd, packet, packet_size, 0,
-                       (struct sockaddr*) &client->rtp_addr, sizeof(client->rtp_addr)) < 0) {
-                IMP_LOG_ERR(TAG, "Failed to send H.265 single NAL RTP packet: %s", strerror(errno));
+            if (rtsp_udp_send(client, packet, (size_t)packet_size) < 0)
                 return -1;
-            }
         } else {
-            /* TCP transport */
-            uint8_t header[4] = {'$', client->rtp_port, (packet_size >> 8) & 0xFF, packet_size & 0xFF};
-            if (send(client->socket_fd, header, 4, 0) < 4 ||
-                send(client->socket_fd, packet, packet_size, 0) < packet_size) {
-                IMP_LOG_ERR(TAG, "Failed to send H.265 single NAL RTP packet: %s", strerror(errno));
-                return -1;
-            }
+            int queued = rtsp_send_tcp_rtp(client, packet, RTP_HEADER_SIZE, nal_unit_data, nal_unit_size);
+            if (queued < 0)
+                return queued;
         }
 
         return packet_size;
@@ -2571,30 +2890,12 @@ static int send_h265_fragmented_rtp(
 
         /* Send packet */
         if (client->transport_mode == RTSP_TRANSPORT_UDP) {
-            if (sendto(client->rtp_socket_fd,
-                       packet,
-                       packet_size,
-                       0,
-                       (struct sockaddr*) &client->rtp_addr,
-                       sizeof(client->rtp_addr))
-                < 0) {
-                IMP_LOG_ERR(TAG, "Failed to send H.265 FU RTP packet: %s", strerror(errno));
+            if (rtsp_udp_send(client, packet, (size_t)packet_size) < 0)
                 return -1;
-            }
         } else {
-            /* TCP transport */
-            uint8_t header[4];
-            header[0] = '$';
-            header[1] = client->rtp_port;
-            header[2] = (packet_size >> 8) & 0xFF;
-            header[3] = packet_size & 0xFF;
-
-            if (send(client->socket_fd, header, 4, 0) < 4) {
-                return -1;
-            }
-            if (send(client->socket_fd, packet, packet_size, 0) < packet_size) {
-                return -1;
-            }
+            int queued = rtsp_send_tcp_rtp(client, packet, RTP_HEADER_SIZE + 3, nal_data, (size_t)payload_size);
+            if (queued < 0)
+                return queued;
         }
 
         nal_data += payload_size;
@@ -2620,7 +2921,6 @@ static int send_h264_fragmented_rtp(
     const uint8_t* nal_data = data;
     unsigned int remaining = size;
     int fragments_sent = 0;
-    int rtp_socket = -1;
 
     /* Skip NAL unit start codes (0x00 0x00 0x00 0x01 or 0x00 0x00 0x01) */
     if (size >= 4 && nal_data[0] == 0x00 && nal_data[1] == 0x00 && nal_data[2] == 0x00
@@ -2673,33 +2973,12 @@ static int send_h264_fragmented_rtp(
 
         /* Send packet */
         if (client->transport_mode == RTSP_TRANSPORT_UDP) {
-            if (sendto(client->rtp_socket_fd, packet, packet_size, 0,
-                       (struct sockaddr*) &client->rtp_addr, sizeof(client->rtp_addr)) < 0) {
-                IMP_LOG_ERR(TAG, "Failed to send H.264 single NAL RTP packet: %s", strerror(errno));
+            if (rtsp_udp_send(client, packet, (size_t)packet_size) < 0)
                 return -1;
-            }
         } else {
-            /* TCP transport - combine header and packet for single send() */
-            uint8_t tcp_packet[MAX_RTP_PACKET_SIZE + 4];
-            tcp_packet[0] = '$';
-            tcp_packet[1] = client->rtp_port;
-            tcp_packet[2] = (packet_size >> 8) & 0xFF;
-            tcp_packet[3] = packet_size & 0xFF;
-
-            /* Copy RTP packet after TCP header */
-            memcpy(tcp_packet + 4, packet, packet_size);
-
-            int total_size = packet_size + 4;
-            ssize_t sent = rtsp_client_tls_write(client, (const char*)tcp_packet, total_size);
-            if (sent < total_size) {
-                IMP_LOG_ERR(TAG, "Failed to send H.264 single NAL RTP packet: %zd/%d bytes, error: %s", sent, total_size, strerror(errno));
-                return -1;
-            }
-
-            /* Add small delay for TLS clients to prevent overwhelming the connection */
-            if (client->use_tls) {
-                usleep(25); /* Reduced to 0.025ms delay for TLS flow control */
-            }
+            int queued = rtsp_send_tcp_rtp(client, packet, RTP_HEADER_SIZE, nal_data, remaining);
+            if (queued < 0)
+                return queued;
         }
 
         return packet_size;
@@ -2708,11 +2987,6 @@ static int send_h264_fragmented_rtp(
     /* Skip the original NAL header */
     nal_data++;
     remaining--;
-
-    /* Use UDP socket created during SETUP */
-    if (client->transport_mode == RTSP_TRANSPORT_UDP) {
-        rtp_socket = client->rtp_socket_fd;
-    }
 
     while (remaining > 0) {
         uint8_t packet[MAX_RTP_PACKET_SIZE];
@@ -2757,38 +3031,12 @@ static int send_h264_fragmented_rtp(
 
         /* Send fragment */
         if (client->transport_mode == RTSP_TRANSPORT_UDP) {
-            if (sendto(rtp_socket,
-                       packet,
-                       packet_size,
-                       0,
-                       (struct sockaddr*) &client->rtp_addr,
-                       sizeof(client->rtp_addr))
-                < 0) {
-                IMP_LOG_ERR(TAG, "Failed to send RTP fragment: %s", strerror(errno));
+            if (rtsp_udp_send(client, packet, (size_t)packet_size) < 0)
                 return -1;
-            }
         } else {
-            /* TCP transport - combine header and packet for single send() */
-            uint8_t tcp_packet[MAX_RTP_PACKET_SIZE + 4];
-            tcp_packet[0] = '$';
-            tcp_packet[1] = client->rtp_port;
-            tcp_packet[2] = (packet_size >> 8) & 0xFF;
-            tcp_packet[3] = packet_size & 0xFF;
-
-            /* Copy RTP packet after TCP header */
-            memcpy(tcp_packet + 4, packet, packet_size);
-
-            int total_size = packet_size + 4;
-            ssize_t sent = rtsp_client_tls_write(client, (const char*)tcp_packet, total_size);
-            if (sent < total_size) {
-                IMP_LOG_ERR(TAG, "Failed to send RTP fragment: %zd/%d bytes, error: %s", sent, total_size, strerror(errno));
-                return -1;
-            }
-
-            /* Add small delay for TLS clients to prevent overwhelming the connection */
-            if (client->use_tls) {
-                usleep(25); /* Reduced to 0.025ms delay for TLS flow control */
-            }
+            int queued = rtsp_send_tcp_rtp(client, packet, RTP_HEADER_SIZE + 2, nal_data, (size_t)payload_size);
+            if (queued < 0)
+                return queued;
         }
 
         nal_data += payload_size;
@@ -2902,89 +3150,26 @@ static int send_rtp_packet(
 
     /* Send packet */
     if (client->transport_mode == RTSP_TRANSPORT_UDP) {
-        /* UDP transport - use socket created during SETUP */
         if (client->rtp_socket_fd < 0) {
             IMP_LOG_ERR(TAG, "RTP socket not initialized (fd=%d)", client->rtp_socket_fd);
             return -1;
         }
-
-        ssize_t sent = sendto(client->rtp_socket_fd,
-                             packet,
-                             packet_size,
-                             0,
-                             (struct sockaddr*) &client->rtp_addr,
-                             sizeof(client->rtp_addr));
-        if (sent < 0) {
-            IMP_LOG_ERR(TAG, "Failed to send RTP packet: %s", strerror(errno));
-            /* Track send failures */
-            static int send_failures = 0;
-            send_failures++;
-            if (send_failures % 100 == 1) {
-                IMP_LOG_WARN(TAG, "RTP send failures: %d total", send_failures);
-            }
+        if (rtsp_udp_send(client, packet, (size_t)packet_size) < 0)
             return -1;
-        } else if (sent != packet_size) {
-            IMP_LOG_WARN(TAG, "Partial RTP packet sent: %zd/%d bytes to %s:%d",
-                        sent, packet_size, inet_ntoa(client->rtp_addr.sin_addr), ntohs(client->rtp_addr.sin_port));
-            /* Track partial sends */
-            static int partial_sends = 0;
-            partial_sends++;
-            if (partial_sends % 50 == 1) {
-                IMP_LOG_WARN(TAG, "RTP partial sends: %d total", partial_sends);
-            }
-        }
-
-        // IMP_LOG_INFO(TAG, "Sent RTP packet: %zd bytes to %s:%d (socket=%d)",
-        //             sent, inet_ntoa(client->rtp_addr.sin_addr), ntohs(client->rtp_addr.sin_port), client->rtp_socket_fd);
     } else {
-        /* TCP transport (interleaved) - use proper framing for both TLS and non-TLS */
-        uint8_t header[4];
-        header[0] = '$';              /* Dollar sign for interleaved data */
-        header[1] = client->rtp_port; /* Channel ID */
-        header[2] = (packet_size >> 8) & 0xFF;
-        header[3] = packet_size & 0xFF;
+        const uint8_t* tcp_payload = packet + RTP_HEADER_SIZE;
+        size_t tcp_payload_len = (size_t)packet_size - RTP_HEADER_SIZE;
+        int queued;
 
-        /* Extract RTP header info for debugging */
-        uint16_t seq_num = (packet[2] << 8) | packet[3];
-        uint32_t rtp_timestamp = (packet[4] << 24) | (packet[5] << 16) | (packet[6] << 8) | packet[7];
-        bool marker_bit = (packet[1] & 0x80) != 0;
-
-        // IMP_LOG_DBG(TAG, "Sending TCP RTP: channel=%d, size=%d, seq=%u, ts=%u, marker=%d, socket=%d, TLS=%s",
-        //             client->rtp_port, packet_size, seq_num, rtp_timestamp, marker_bit, client->socket_fd,
-        //             client->use_tls ? "yes" : "no");
-
-        /* Validate that RTP packet doesn't start with RTSP-like data */
         if (packet_size >= 4 &&
             (memcmp(packet, "RTSP", 4) == 0 || memcmp(packet, "GET ", 4) == 0 ||
              memcmp(packet, "POST", 4) == 0 || memcmp(packet, "OPTI", 4) == 0)) {
             IMP_LOG_WARN(TAG, "RTP packet starts with HTTP/RTSP-like data, skipping to prevent client confusion");
-            return 0; /* Skip this packet */
+            return 0;
         }
-
-        /* Combine header and packet for single send() to reduce TCP overhead */
-        uint8_t tcp_packet[MAX_RTP_PACKET_SIZE + 4];
-        memcpy(tcp_packet, header, 4);
-        memcpy(tcp_packet + 4, packet, packet_size);
-
-        int total_size = packet_size + 4;
-        ssize_t sent = rtsp_client_tls_write(client, (const char*)tcp_packet, total_size);
-        if (sent < total_size) {
-            /* Log the specific error and what might be causing 501 responses */
-            if (sent == -1) {
-                IMP_LOG_ERR(TAG, "TCP RTP send failed completely: %s (this might cause client 501 responses)", strerror(errno));
-            } else {
-                IMP_LOG_ERR(TAG, "TCP RTP partial send: %zd/%d bytes, error: %s (this might cause client 501 responses)",
-                           sent, total_size, strerror(errno));
-            }
-            return -1;
-        }
-
-        /* Add small delay for TLS clients to prevent overwhelming the connection */
-        if (client->use_tls) {
-            usleep(50); /* Reduced to 0.05ms delay for TLS flow control */
-        }
-
-        // IMP_LOG_DBG(TAG, "TCP RTP sent successfully: header=4 bytes, packet=%d bytes", packet_size);
+        queued = rtsp_send_tcp_rtp(client, packet, RTP_HEADER_SIZE, tcp_payload, tcp_payload_len);
+        if (queued < 0)
+            return queued;
     }
 
     return packet_size;
@@ -3024,28 +3209,44 @@ static rtsp_client_t* find_free_client_slot(rtsp_server_t* server)
 
 static void cleanup_client(rtsp_client_t* client)
 {
+    int fd = -1;
+    int rtp = -1;
+
     if (!client)
         return;
 
-    /* Clean up TLS context first */
-    rtsp_client_tls_cleanup(client);
-
-    /* Close sockets */
-    if (client->socket_fd >= 0) {
-        close(client->socket_fd);
+    if (client->tx_lock_ready) {
+        pthread_mutex_lock(&client->tx_lock);
+        client->active = false;
+        client->close_requested = 0;
+        client->tx_frame = NULL;
+        client->tx_frame_base = NULL;
+        net_sendq_reset(client->tx);
+        /* TLS close_notify may write; keep socket_fd until that returns. */
+        rtsp_client_tls_cleanup(client);
+        fd = client->socket_fd;
         client->socket_fd = -1;
-    }
-
-    if (client->rtp_socket_fd >= 0) {
-        close(client->rtp_socket_fd);
+        rtp = client->rtp_socket_fd;
+        client->rtp_socket_fd = -1;
+        pthread_mutex_unlock(&client->tx_lock);
+    } else {
+        client->active = false;
+        rtsp_client_tls_cleanup(client);
+        fd = client->socket_fd;
+        client->socket_fd = -1;
+        rtp = client->rtp_socket_fd;
         client->rtp_socket_fd = -1;
     }
+
+    if (fd >= 0)
+        close(fd);
+    if (rtp >= 0)
+        close(rtp);
 
     /* Destroy SSL mutex */
     pthread_mutex_destroy(&client->ssl_mutex);
 
     /* Reset client state */
-    client->active = false;
     client->state = RTSP_CLIENT_STATE_INIT;
     client->session_id[0] = '\0';
 
@@ -3251,6 +3452,10 @@ static int rtsp_client_tls_read(rtsp_client_t* client, char* buffer, size_t leng
         if (ssl_error == SSL_ERROR_ZERO_RETURN) {
             IMP_LOG_DBG(TAG, "TLS connection closed by client");
             return 0;
+        }
+        if (ssl_error == SSL_ERROR_WANT_READ || ssl_error == SSL_ERROR_WANT_WRITE) {
+            errno = EAGAIN;
+            return -1;
         }
         IMP_LOG_ERR(TAG, "TLS read failed: %d (SSL error: %d)", ret, ssl_error);
         return -1;
@@ -3720,7 +3925,7 @@ static int rtsp_client_tls_accept(rtsp_server_t* server, rtsp_client_t* client, 
 
     /* Set BIO callbacks */
     IMP_LOG_DBG(TAG, "TLS accept: calling mbedtls_ssl_set_bio with client_fd=%d", client_fd);
-    mbedtls_ssl_set_bio(ssl, &client_fd, mbedtls_net_send, mbedtls_net_recv, NULL);
+    mbedtls_ssl_set_bio(ssl, &client->socket_fd, mbedtls_net_send, mbedtls_net_recv, NULL);
     IMP_LOG_DBG(TAG, "TLS accept: mbedtls_ssl_set_bio completed");
 
     /* Perform TLS handshake */

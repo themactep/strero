@@ -47,8 +47,14 @@ static struct {
 int http_server_socket = -1;
 pthread_t http_thread;
 
+/* One request at a time must not stall accept(). MJPEG takes the socket. */
+static __thread int http_client_keeps_socket;
+static volatile int g_http_workers;
+
 /* Forward declarations */
 static void* http_module_server_thread(void* arg);
+static void http_serve_client(int client_socket);
+static void* http_client_worker(void* arg);
 static void handle_api_overview_request(int client_socket);
 static void handle_api_overview_wrapper(int client_socket, const char* request);
 static void* mjpeg_stream_thread(void* arg);
@@ -221,8 +227,9 @@ int http_module_stop(void)
         return 0;
     }
 
-    /* Signal thread to exit */
+    /* Signal thread to exit and stop long-lived streams such as MJPEG. */
     g_http_module_state.thread_should_exit = true;
+    http_server_running = false;
 
     /* Close server socket to unblock accept() */
     if (g_http_module_state.server_socket >= 0) {
@@ -234,6 +241,17 @@ int http_module_stop(void)
     if (pthread_join(g_http_module_state.server_thread, NULL) != 0) {
         IMP_LOG_ERR(TAG, "Failed to join HTTP server thread");
         return -1;
+    }
+
+    {
+        int spins = 0;
+        while (g_http_workers > 0 && spins < 100) {
+            usleep(20000);
+            spins++;
+        }
+        if (g_http_workers > 0) {
+            IMP_LOG_WARN(TAG, "HTTP stop with %d client workers still running", g_http_workers);
+        }
     }
 
     g_http_module_state.running = false;
@@ -481,6 +499,153 @@ int register_http_module(void)
     return module_register(&http_module_info);
 }
 
+static void http_client_keep_socket(void)
+{
+    http_client_keeps_socket = 1;
+}
+
+static void http_apply_io_timeouts(int fd)
+{
+    int timeout_ms = g_http_module_state.config.request_timeout_ms;
+    struct timeval tv;
+
+    if (timeout_ms <= 0)
+        timeout_ms = 5000;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+/* Read and answer one HTTP client. Runs off the accept thread. */
+static void http_serve_client(int client_socket)
+{
+    char request[8192];
+    int total_bytes_read = 0;
+    int bytes_read;
+
+    http_client_keeps_socket = 0;
+    http_apply_io_timeouts(client_socket);
+
+    bytes_read = recv(client_socket, request, sizeof(request) - 1, 0);
+    if (bytes_read > 0) {
+        total_bytes_read = bytes_read;
+        request[total_bytes_read] = '\0';
+
+        char* content_length_header = strstr(request, "Content-Length: ");
+        if (content_length_header) {
+            int content_length = atoi(content_length_header + 16);
+            char* headers_end = strstr(request, "\r\n\r\n");
+            if (headers_end) {
+                int headers_len = (headers_end - request) + 4;
+                int body_received = total_bytes_read - headers_len;
+
+                while (body_received < content_length && total_bytes_read < (int)sizeof(request) - 1) {
+                    bytes_read = recv(client_socket, request + total_bytes_read,
+                                      sizeof(request) - 1 - total_bytes_read, 0);
+                    if (bytes_read <= 0)
+                        break;
+                    total_bytes_read += bytes_read;
+                    body_received += bytes_read;
+                    request[total_bytes_read] = '\0';
+                }
+            }
+        }
+    }
+
+    if (total_bytes_read > 0) {
+        client_info_t client_info;
+        int is_onvif_request;
+        auth_result_t auth_result;
+
+        IMP_LOG_DBG(TAG, "HTTP Request: %s", request);
+
+        if (auth_get_client_info(client_socket, &client_info) < 0) {
+            IMP_LOG_ERR(TAG, "Failed to get client information");
+            goto done;
+        }
+
+        is_onvif_request = (strstr(request, "/onvif/") != NULL);
+        auth_result = AUTH_RESULT_SUCCESS;
+        if (!is_onvif_request) {
+            auth_result = auth_check_http_request(request, &g_http_module_state.config.auth, &client_info);
+        } else {
+            IMP_LOG_DBG(TAG, "ONVIF request detected - bypassing HTTP authentication");
+        }
+
+        if (auth_result == AUTH_RESULT_REQUIRED) {
+            char auth_header[256];
+            const char* html_content = "<!DOCTYPE html>"
+                                       "<html><head><title>401 Unauthorized</title></head><body>"
+                                       "<h1>401 - Unauthorized</h1>"
+                                       "<p>Authentication required.</p>"
+                                       "</body></html>";
+            char response[1024];
+
+            auth_generate_www_authenticate_header("Thingino Streamer", auth_header);
+            snprintf(response, sizeof(response),
+                "HTTP/1.1 401 Unauthorized\r\n"
+                "%s\r\n"
+                "Content-Type: text/html\r\n"
+                "Content-Length: %zu\r\n"
+                "Connection: close\r\n"
+                "\r\n"
+                "%s",
+                auth_header, strlen(html_content), html_content);
+            send(client_socket, response, strlen(response), MSG_NOSIGNAL);
+            IMP_LOG_INFO(TAG, "401 - Authentication required for %s", client_info.ip_string);
+        } else if (auth_result == AUTH_RESULT_INVALID) {
+            const char* html_content = "<!DOCTYPE html>"
+                                       "<html><head><title>403 Forbidden</title></head><body>"
+                                       "<h1>403 - Forbidden</h1>"
+                                       "<p>Invalid credentials.</p>"
+                                       "</body></html>";
+            http_send_response(client_socket, HTTP_STATUS_FORBIDDEN, "text/html", html_content);
+            IMP_LOG_WARN(TAG, "403 - Invalid credentials from %s", client_info.ip_string);
+        } else if (auth_result == AUTH_RESULT_SUCCESS) {
+            if (auth_is_required(&g_http_module_state.config.auth, &client_info))
+                IMP_LOG_INFO(TAG, "Authenticated request from %s", client_info.ip_string);
+            else
+                IMP_LOG_DBG(TAG, "Localhost bypass for %s", client_info.ip_string);
+
+            if (http_router_dispatch(request, client_socket) == 0) {
+                /* Route handled by dynamic router */
+            } else {
+                const char* html_content = "<!DOCTYPE html>"
+                                           "<html><head><title>404 Not Found</title></head><body>"
+                                           "<h1>404 - Not Found</h1>"
+                                           "<p>The requested path was not found.</p>"
+                                           "<p><a href=\"/\">View API documentation</a></p>"
+                                           "</body></html>";
+                IMP_LOG_WARN(TAG, "404 - Unknown path in request: %s", request);
+                http_send_response(client_socket, HTTP_STATUS_NOT_FOUND, "text/html", html_content);
+            }
+        } else {
+            IMP_LOG_ERR(TAG, "Authentication system error for %s", client_info.ip_string);
+            http_send_error(client_socket, HTTP_STATUS_INTERNAL_SERVER_ERROR, "Authentication system error");
+        }
+    }
+
+done:
+    if (!http_client_keeps_socket)
+        close(client_socket);
+}
+
+typedef struct {
+    int client_socket;
+} http_worker_arg_t;
+
+static void* http_client_worker(void* arg)
+{
+    http_worker_arg_t* job = (http_worker_arg_t*)arg;
+    int client_socket = job->client_socket;
+
+    free(job);
+    http_serve_client(client_socket);
+    __sync_sub_and_fetch(&g_http_workers, 1);
+    return NULL;
+}
+
 /* HTTP server thread implementation */
 static void* http_module_server_thread(void* arg)
 {
@@ -535,140 +700,66 @@ static void* http_module_server_thread(void* arg)
             continue;
         }
 
-        /* Optimize client socket for performance */
+        /* Hand the client to a worker so a slow read/response cannot stall accept. */
         int opt = 1;
-        /* Disable Nagle's algorithm for faster small packet transmission */
+        int limit;
+        int workers;
+        http_worker_arg_t* job;
+        pthread_t worker;
+        pthread_attr_t attr;
+
         setsockopt(client_socket, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
-        /* Set larger send buffer for better throughput */
-        int send_buffer = 64 * 1024; /* 64KB send buffer */
-        setsockopt(client_socket, SOL_SOCKET, SO_SNDBUF, &send_buffer, sizeof(send_buffer));
-
-        /* Read HTTP request - handle large ONVIF SOAP requests properly */
-        char request[8192]; /* Larger buffer for ONVIF SOAP requests */
-        int total_bytes_read = 0;
-        int bytes_read;
-
-        /* Read initial chunk */
-        bytes_read = recv(client_socket, request, sizeof(request) - 1, 0);
-        if (bytes_read > 0) {
-            total_bytes_read = bytes_read;
-            request[total_bytes_read] = '\0';
-
-            /* Check if we have Content-Length header and need to read more */
-            char* content_length_header = strstr(request, "Content-Length: ");
-            if (content_length_header) {
-                int content_length = atoi(content_length_header + 16);
-                char* headers_end = strstr(request, "\r\n\r\n");
-                if (headers_end) {
-                    int headers_len = (headers_end - request) + 4;
-                    int body_received = total_bytes_read - headers_len;
-
-                    /* Read remaining body if needed */
-                    while (body_received < content_length && total_bytes_read < sizeof(request) - 1) {
-                        bytes_read = recv(client_socket, request + total_bytes_read,
-                                        sizeof(request) - 1 - total_bytes_read, 0);
-                        if (bytes_read <= 0) break;
-                        total_bytes_read += bytes_read;
-                        body_received += bytes_read;
-                        request[total_bytes_read] = '\0';
-                    }
-                }
-            }
+        {
+            int send_buffer = 64 * 1024;
+            setsockopt(client_socket, SOL_SOCKET, SO_SNDBUF, &send_buffer, sizeof(send_buffer));
         }
 
-        if (total_bytes_read > 0) {
-
-            /* Debug: Log the request */
-            IMP_LOG_DBG(TAG, "HTTP Request: %s", request);
-
-            /* Get client information for authentication */
-            client_info_t client_info;
-            if (auth_get_client_info(client_socket, &client_info) < 0) {
-                IMP_LOG_ERR(TAG, "Failed to get client information");
-                close(client_socket);
-                continue;
-            }
-
-            /* Check if this is an ONVIF request - let ONVIF module handle its own authentication */
-            bool is_onvif_request = (strstr(request, "/onvif/") != NULL);
-
-            auth_result_t auth_result = AUTH_RESULT_SUCCESS; /* Default to success for ONVIF */
-
-            /* Only apply HTTP module authentication to non-ONVIF requests */
-            if (!is_onvif_request) {
-                auth_result = auth_check_http_request(request, &g_http_module_state.config.auth, &client_info);
-            } else {
-                IMP_LOG_DBG(TAG, "ONVIF request detected - bypassing HTTP authentication");
-            }
-
-            if (auth_result == AUTH_RESULT_REQUIRED) {
-                /* Send 401 Unauthorized with WWW-Authenticate header */
-                char auth_header[256];
-                auth_generate_www_authenticate_header("Thingino Streamer", auth_header);
-
-                const char* html_content = "<!DOCTYPE html>"
-                                           "<html><head><title>401 Unauthorized</title></head><body>"
-                                           "<h1>401 - Unauthorized</h1>"
-                                           "<p>Authentication required.</p>"
-                                           "</body></html>";
-
-                char response[1024];
-                snprintf(response, sizeof(response),
-                    "HTTP/1.1 401 Unauthorized\r\n"
-                    "%s\r\n"
-                    "Content-Type: text/html\r\n"
-                    "Content-Length: %zu\r\n"
-                    "Connection: close\r\n"
-                    "\r\n"
-                    "%s",
-                    auth_header, strlen(html_content), html_content);
-
-                send(client_socket, response, strlen(response), 0);
-                IMP_LOG_INFO(TAG, "401 - Authentication required for %s", client_info.ip_string);
-            } else if (auth_result == AUTH_RESULT_INVALID) {
-                /* Send 403 Forbidden */
-                const char* html_content = "<!DOCTYPE html>"
-                                           "<html><head><title>403 Forbidden</title></head><body>"
-                                           "<h1>403 - Forbidden</h1>"
-                                           "<p>Invalid credentials.</p>"
-                                           "</body></html>";
-
-                http_send_response(client_socket, HTTP_STATUS_FORBIDDEN, "text/html", html_content);
-                IMP_LOG_WARN(TAG, "403 - Invalid credentials from %s", client_info.ip_string);
-            } else if (auth_result == AUTH_RESULT_SUCCESS) {
-                /* Authentication successful or not required, route the request */
-                if (auth_is_required(&g_http_module_state.config.auth, &client_info)) {
-                    IMP_LOG_INFO(TAG, "Authenticated request from %s", client_info.ip_string);
-                } else {
-                    IMP_LOG_DBG(TAG, "Localhost bypass for %s", client_info.ip_string);
-                }
-
-                /* Route request using dynamic router */
-                if (http_router_dispatch(request, client_socket) == 0) {
-                    /* Route handled by dynamic router */
-                } else {
-                    /* Send 404 for unknown paths */
-                    IMP_LOG_WARN(TAG, "404 - Unknown path in request: %s", request);
-                    const char* html_content = "<!DOCTYPE html>"
-                                               "<html><head><title>404 Not Found</title></head><body>"
-                                               "<h1>404 - Not Found</h1>"
-                                               "<p>The requested path was not found.</p>"
-                                               "<p><a href=\"/\">View API documentation</a></p>"
-                                               "</body></html>";
-
-                    http_send_response(client_socket, HTTP_STATUS_NOT_FOUND, "text/html", html_content);
-                }
-            } else {
-                /* Authentication system error */
-                IMP_LOG_ERR(TAG, "Authentication system error for %s", client_info.ip_string);
-                http_send_error(client_socket, HTTP_STATUS_INTERNAL_SERVER_ERROR, "Authentication system error");
-            }
-        } else {
+        limit = g_http_module_state.config.max_connections;
+        if (limit <= 0)
+            limit = 8;
+        workers = __sync_add_and_fetch(&g_http_workers, 1);
+        if (workers > limit) {
+            const char* busy =
+                "HTTP/1.1 503 Service Unavailable\r\n"
+                "Connection: close\r\n"
+                "Content-Length: 0\r\n"
+                "\r\n";
+            __sync_sub_and_fetch(&g_http_workers, 1);
+            send(client_socket, busy, strlen(busy), MSG_NOSIGNAL);
             close(client_socket);
+            continue;
         }
+
+        job = malloc(sizeof(*job));
+        if (!job) {
+            __sync_sub_and_fetch(&g_http_workers, 1);
+            close(client_socket);
+            continue;
+        }
+        job->client_socket = client_socket;
+
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (pthread_attr_setstacksize(&attr, 256 * 1024) != 0) {
+            pthread_attr_destroy(&attr);
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        }
+        if (pthread_create(&worker, &attr, http_client_worker, job) != 0) {
+            pthread_attr_destroy(&attr);
+            __sync_sub_and_fetch(&g_http_workers, 1);
+            close(client_socket);
+            free(job);
+            IMP_LOG_ERR(TAG, "Failed to create HTTP client worker");
+            continue;
+        }
+        pthread_attr_destroy(&attr);
     }
 
-    close(g_http_module_state.server_socket);
+    if (g_http_module_state.server_socket >= 0) {
+        close(g_http_module_state.server_socket);
+        g_http_module_state.server_socket = -1;
+    }
     IMP_LOG_INFO(TAG, "HTTP server thread exiting");
     return NULL;
 }
@@ -870,8 +961,9 @@ void http_send_binary(int client_socket, const char* content_type, const void* d
     while (hremaining > 0) {
         ssize_t sent = send(client_socket, hptr, hremaining, MSG_NOSIGNAL);
         if (sent < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) continue; /* No delay - retry immediately */
-            IMP_LOG_ERR(TAG, "Failed to send header");
+            if (errno == EINTR)
+                continue;
+            IMP_LOG_ERR(TAG, "Failed to send header: %s", strerror(errno));
             return;
         }
         if (sent == 0) break;
@@ -887,8 +979,9 @@ void http_send_binary(int client_socket, const char* content_type, const void* d
         while (dremaining > 0) {
             ssize_t sent = send(client_socket, dptr, dremaining, MSG_NOSIGNAL);
             if (sent < 0) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK) continue; /* No delay - retry immediately */
-                IMP_LOG_ERR(TAG, "Failed to send binary data");
+                if (errno == EINTR)
+                    continue;
+                IMP_LOG_ERR(TAG, "Failed to send binary data: %s", strerror(errno));
                 return;
             }
             if (sent == 0) break;
@@ -1265,6 +1358,7 @@ void handle_mjpeg_stream(int client_socket, int channel)
     }
 
     pthread_attr_destroy(&attr);
+    http_client_keep_socket();
     IMP_LOG_INFO(TAG, "Created MJPEG streaming thread for channel %d", channel);
 
     /* Note: client_socket will be closed by the thread, don't close it here */
