@@ -174,7 +174,8 @@ C_SOURCES_CORE          = $(SRC_DIR)/main.c \
                           $(SRC_DIR)/module_system.c \
                           $(SRC_DIR)/frame_manager.c \
                           $(SRC_DIR)/auth_utils.c \
-                          $(SRC_DIR)/snapshot_fallback.c
+                          $(SRC_DIR)/snapshot_fallback.c \
+                          $(SRC_DIR)/net_sendq.c
 
 # HAL sources (platform-selected)
 ifneq (,$(findstring -DPLATFORM_T31,$(CFLAGS)))
@@ -386,7 +387,16 @@ $(TARGET): $(OBJECTS) $(VERSION_FILE)
 # Phony Targets
 # =============================================================================
 
-.PHONY: all clean distclean t31 t23 t20 t21 t30 t10 install
+.PHONY: all clean distclean t31 t23 t20 t21 t30 t10 install test
+
+# Host-side queue tests. Uses the system compiler so a cross CC is not required.
+test:
+	mkdir -p tmp
+	gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -pthread -O1 -g \
+		-Isrc -o tmp/test_net_sendq tests/test_net_sendq.c src/net_sendq.c
+	gcc -std=c99 -D_GNU_SOURCE -Wall -Wextra -Werror -pthread -O1 -g \
+		-Isrc -c -o tmp/rtsp_tx.o src/modules/rtsp/rtsp_tx.c
+	./tmp/test_net_sendq
 
 # Default Target
 # --------------

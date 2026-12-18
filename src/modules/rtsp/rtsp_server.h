@@ -16,6 +16,7 @@
 #include <sys/time.h>
 
 #include "../../auth_utils.h"
+#include "../../net_sendq.h"
 
 /* Forward declaration for stream_info_t */
 typedef struct {
@@ -118,6 +119,15 @@ typedef struct rtsp_client {
     void* entropy_context;            /* Random context (mbedTLS only) */
     void* ctr_drbg_context;           /* Random generator context (mbedTLS only) */
     pthread_mutex_t ssl_mutex;        /* Mutex to protect SSL operations from concurrent access */
+
+    /* Non-blocking TCP queue for interleaved media and RTSP responses. */
+    net_sendq_t *tx;
+    pthread_mutex_t tx_lock;
+    int tx_lock_ready;
+    int close_requested;
+    /* Shared frame borrowed for the duration of one send call. Not owned. */
+    net_buf_t *tx_frame;
+    const uint8_t *tx_frame_base;
 } rtsp_client_t;
 
 /* Video stream configuration */
@@ -211,6 +221,10 @@ struct rtsp_server {
     void* tls_ctr_drbg;               /* Random generator (mbedTLS only) */
     void* tls_cert_context;           /* Certificate context (mbedTLS only) */
     void* tls_key_context;            /* Private key context (mbedTLS only) */
+
+    /* Wakes the server thread when a client queue needs another POLLOUT watch. */
+    int tx_wake_r;
+    int tx_wake_w;
 };
 
 /* Function declarations */

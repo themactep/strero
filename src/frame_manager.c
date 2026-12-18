@@ -406,6 +406,9 @@ static int process_frame_from_encoder(int channel)
 
 static void distribute_frame_to_consumers(const frame_info_t* frame)
 {
+    frame_consumer_callback_t callbacks[MAX_FRAME_CONSUMERS];
+    void* user_data[MAX_FRAME_CONSUMERS];
+    int ncallbacks = 0;
     int channel_bit = 1 << frame->channel;
 
     pthread_mutex_lock(&g_frame_manager.consumers_mutex);
@@ -427,14 +430,19 @@ static void distribute_frame_to_consumers(const frame_info_t* frame)
                          (consumer->active && (consumer->channel_mask & channel_bit)) ? 1 : 0);
         }
 
-        /* Check if consumer is active and wants this channel */
-        if (consumer->active && (consumer->channel_mask & channel_bit)) {
-            /* Call the consumer callback */
-            consumer->callback(frame, consumer->user_data);
+        /* Snapshot matching consumers, then invoke them without the list lock so a
+         * slow network send cannot block registration or the next consumer. */
+        if (consumer->active && (consumer->channel_mask & channel_bit) && consumer->callback) {
+            callbacks[ncallbacks] = consumer->callback;
+            user_data[ncallbacks] = consumer->user_data;
+            ncallbacks++;
         }
     }
 
     pthread_mutex_unlock(&g_frame_manager.consumers_mutex);
+
+    for (int i = 0; i < ncallbacks; i++)
+        callbacks[i](frame, user_data[i]);
 }
 
 static void extract_stream_params(const frame_info_t* frame)
